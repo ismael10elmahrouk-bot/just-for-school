@@ -71,7 +71,14 @@
       if (overlay) overlay.click();
       openPanel();
     });
-    footer.parentNode.insertBefore(button, footer);
+    var items = document.querySelectorAll('.drawer-item');
+    var anchor = null;
+    for (var i = 0; i < items.length; i += 1) {
+      var label = items[i].querySelector('.drawer-label');
+      if (label && label.textContent.trim() === 'Couleurs') { anchor = items[i]; break; }
+    }
+    if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(button, anchor);
+    else if (footer.parentNode) footer.parentNode.insertBefore(button, footer);
   }
 
   function startObserver() {
