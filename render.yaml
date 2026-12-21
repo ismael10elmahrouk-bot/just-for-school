@@ -1,5 +1,5 @@
-# Déploiement Render (https://render.com) — Blueprint prêt à l'emploi.
-# Dans Render : New > Blueprint, choisir le dépôt, puis renseigner APP_USER / APP_PASS.
+﻿# Deploiement Render (https://render.com) - Blueprint pret a l'emploi.
+# Dans Render : New > Blueprint, choisir le depot, puis renseigner APP_USER / APP_PASS.
 services:
   - type: web
     name: just-for-school
@@ -7,7 +7,7 @@ services:
     plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    healthCheckPath: /
+    healthCheckPath: /__health
     envVars:
       - key: APP_USER
         sync: false
