@@ -1,0 +1,19 @@
+name: Garder le serveur eveille
+
+on:
+  schedule:
+    # Toutes les 5 minutes : evite la mise en veille de Render (15 min d'inactivite)
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping sante
+        run: |
+          curl -fsS --retry 3 --retry-delay 10 --max-time 60 https://just-for-school.onrender.com/__health
