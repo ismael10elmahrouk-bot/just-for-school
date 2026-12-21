@@ -12,7 +12,8 @@ const http = require('node:http');
 const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomBytes, timingSafeEqual } = require('node:crypto');
+const { randomBytes, timingSafeEqual, createHmac } = require('node:crypto');
+const fiches = require('./fiches-store');
 const { login, serializeSession, describeError } = require('./pronote-backend');
 
 const root = path.resolve(__dirname, 'www');
@@ -151,6 +152,9 @@ function readCookie(req, name) {
 // --- Statistiques de connexion (privées, stockées dans Render Key Value) ------
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const STATS_REDIS_URL = process.env.STATS_REDIS_URL || '';
+const ADMIN_TOKEN = ADMIN_KEY
+  ? createHmac('sha256', ADMIN_KEY).update('jfs-admin-v1').digest('hex')
+  : '';
 let statsClient = null;
 
 async function initStats() {
@@ -274,6 +278,7 @@ async function adminDashboard() {
     <div class="card"><div class="n">${todayCount}</div><div class="l">Aujourd'hui</div></div>
     <div class="card"><div class="n">${last30}</div><div class="l">30 derniers jours</div></div>
   </div>
+  <p style="margin:0 0 18px"><a href="/__admin/fiches" style="color:#00d26a;font-weight:700;text-decoration:none">Gérer les fiches de révision →</a></p>
   <table><thead><tr><th>Identifiant</th><th>Connexions</th><th>Première</th><th>Dernière</th></tr></thead><tbody>${rows}</tbody></table>
   </body></html>`;
 }
@@ -429,7 +434,158 @@ async function handleProxy(req, res, targetParam, sid) {
   }
 }
 
-// --- Serveur HTTP -------------------------------------------------------------
+function isAdmin(req) {
+  if (!ADMIN_TOKEN) return false;
+  const given = Buffer.from(readCookie(req, 'jfs_admin'));
+  const expected = Buffer.from(ADMIN_TOKEN);
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+function setAdminCookie(req, res) {
+  const secure = /https/i.test(String(req.headers['x-forwarded-proto'] || '')) ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `jfs_admin=${ADMIN_TOKEN}; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200${secure}`);
+}
+
+function parseMultipart(req) {
+  return new Promise((resolve, reject) => {
+    let busboy;
+    try { busboy = require('busboy'); } catch (_) { reject(new Error('Module d’envoi indisponible.')); return; }
+    const bb = busboy({ headers: req.headers, limits: { files: 1, fileSize: fiches.MAX_FILE_BYTES, fields: 20 } });
+    const fields = {};
+    let file = null;
+    let tooBig = false;
+    bb.on('file', (name, stream, info) => {
+      const chunks = [];
+      stream.on('data', (chunk) => chunks.push(chunk));
+      stream.on('limit', () => { tooBig = true; });
+      stream.on('end', () => {
+        if (!tooBig && chunks.length) {
+          file = { filename: info.filename, mime: info.mimeType, buffer: Buffer.concat(chunks) };
+        }
+      });
+    });
+    bb.on('field', (name, value) => { fields[name] = value; });
+    bb.on('close', () => {
+      if (tooBig) reject(new Error('Fichier trop volumineux (max 2,5 Mo).'));
+      else resolve({ fields, file });
+    });
+    bb.on('error', reject);
+    req.pipe(bb);
+  });
+}
+
+function formatSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} o`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} Ko`;
+  return `${(n / (1024 * 1024)).toFixed(1)} Mo`;
+}
+
+async function adminFichesPage(error) {
+  const extraStyle = `
+    .panel{background:#171a21;border:1px solid #262b36;border-radius:14px;padding:16px;margin-bottom:16px}
+    .panel h2{font-size:1rem;margin:0 0 12px}
+    .row{display:flex;flex-wrap:wrap;gap:10px}.row>*{flex:1 1 180px}
+    input,select{width:100%;padding:11px;border-radius:10px;border:1px solid #2c3240;background:#0f1115;color:#fff;font-size:.95rem}
+    label{display:block;font-size:.78rem;color:#98a2b3;margin:0 0 6px}
+    button{padding:11px 14px;border:0;border-radius:10px;background:#00ae42;color:#fff;font-weight:700;cursor:pointer}
+    button.danger{background:#3b1d22;color:#ff8a8a;border:1px solid #5a2a32;padding:7px 10px;font-size:.78rem}
+    .inline{display:inline}.tree-subject{margin:18px 0 8px;font-size:1rem;font-weight:700;display:flex;align-items:center;gap:10px}
+    .tree-chapter{margin:10px 0 6px;font-size:.9rem;font-weight:600;color:#c8d0dc;display:flex;align-items:center;gap:10px}
+    .sheet{display:flex;align-items:center;gap:10px;justify-content:space-between;background:#0f1115;border:1px solid #232833;border-radius:10px;padding:9px 12px;margin:6px 0}
+    .sheet a{color:#00d26a;font-weight:600;text-decoration:none}
+    .muted{color:#98a2b3;font-size:.8rem}
+    .notice{padding:10px 12px;border-radius:10px;margin-bottom:14px;font-size:.88rem}
+    .notice.ok{background:#0d2a1a;color:#7ff0b0;border:1px solid #1d5137}
+    .notice.err{background:#2a1216;color:#ffb3b3;border:1px solid #51202a}
+    .top{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:18px}
+    .top a{color:#00d26a;font-weight:700;text-decoration:none;font-size:.85rem}
+  `;
+  if (!statsClient) {
+    return `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fiches - just for school</title><style>${adminStyle}${extraStyle}</style></head><body><h1>Fiches de révision</h1><p class="sub">Stockage indisponible pour le moment.</p></body></html>`;
+  }
+
+  let tree = [];
+  try { tree = await fiches.getTree(statsClient); } catch (_) {}
+  const subjectOptions = tree.map((s) => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`).join('');
+  const chapterOptions = tree.flatMap((s) => s.chapters.map((c) => `<option value="${escapeHtml(c.id)}" data-subject="${escapeHtml(s.id)}">${escapeHtml(s.name)} — ${escapeHtml(c.name)}</option>`)).join('');
+
+  const subjectSelect = (id) => `<select id="${id}" name="subjectId" required><option value="">Choisir une matière…</option>${subjectOptions}</select>`;
+  const chapterSelect = (id) => `<select id="${id}" name="chapterId" required><option value="">Choisir un chapitre…</option>${chapterOptions}</select>`;
+
+  const treeHtml = tree.length ? tree.map((subject) => `
+    <div class="tree-subject">
+      <span>${escapeHtml(subject.name)}</span>
+      <form class="inline" method="post" action="/__admin/fiches" onsubmit="return confirm('Supprimer cette matière et tout son contenu ?')">
+        <input type="hidden" name="action" value="delete-subject"><input type="hidden" name="id" value="${escapeHtml(subject.id)}">
+        <button class="danger" type="submit">Supprimer</button>
+      </form>
+    </div>
+    ${subject.chapters.length ? subject.chapters.map((chapter) => `
+      <div class="tree-chapter">
+        <span>${escapeHtml(chapter.name)}</span>
+        <form class="inline" method="post" action="/__admin/fiches" onsubmit="return confirm('Supprimer ce chapitre et ses fiches ?')">
+          <input type="hidden" name="action" value="delete-chapter"><input type="hidden" name="id" value="${escapeHtml(chapter.id)}">
+          <button class="danger" type="submit">Supprimer</button>
+        </form>
+      </div>
+      ${chapter.sheets.length ? chapter.sheets.map((sheet) => `
+        <div class="sheet">
+          <div><a href="/__fiches/file/${escapeHtml(sheet.id)}" target="_blank" rel="noopener">${escapeHtml(sheet.title)}</a>
+          <div class="muted">${escapeHtml(sheet.filename)} · ${formatSize(sheet.size)}</div></div>
+          <form class="inline" method="post" action="/__admin/fiches" onsubmit="return confirm('Supprimer cette fiche ?')">
+            <input type="hidden" name="action" value="delete-sheet"><input type="hidden" name="id" value="${escapeHtml(sheet.id)}">
+            <button class="danger" type="submit">Supprimer</button>
+          </form>
+        </div>`).join('') : '<p class="muted">Aucune fiche dans ce chapitre.</p>'}
+    `).join('') : '<p class="muted">Aucun chapitre.</p>'}
+  `).join('') : '<p class="muted">Aucune matière pour le moment.</p>';
+
+  return `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Fiches - just for school</title><style>${adminStyle}${extraStyle}</style></head><body>
+  <div class="top"><div><h1>Fiches de révision</h1><p class="sub">Matières → chapitres → fiches · BETA côté élève</p></div><a href="/__admin">← Statistiques</a></div>
+  ${error ? `<div class="notice err">${escapeHtml(error)}</div>` : ''}
+  <div class="panel"><h2>Ajouter une matière</h2>
+    <form method="post" action="/__admin/fiches"><input type="hidden" name="action" value="add-subject">
+      <label>Nom de la matière</label><div class="row"><input name="name" required placeholder="Mathématiques"><button type="submit">Ajouter</button></div>
+    </form>
+  </div>
+  <div class="panel"><h2>Ajouter un chapitre</h2>
+    <form method="post" action="/__admin/fiches"><input type="hidden" name="action" value="add-chapter">
+      <div class="row"><div><label>Matière</label>${subjectSelect('chap-subject')}</div><div><label>Nom du chapitre</label><input name="name" required placeholder="Théorème de Pythagore"></div><button type="submit">Ajouter</button></div>
+    </form>
+  </div>
+  <div class="panel"><h2>Ajouter une fiche</h2>
+    <form method="post" action="/__admin/fiches" enctype="multipart/form-data">
+      <input type="hidden" name="action" value="upload">
+      <div class="row"><div><label>Matière</label>${subjectSelect('up-subject')}</div><div><label>Chapitre</label>${chapterSelect('up-chapter')}</div></div>
+      <div class="row" style="margin-top:10px"><div><label>Titre de la fiche</label><input name="title" required placeholder="Fiche de révision"></div><div><label>Fichier (max 2,5 Mo)</label><input type="file" name="file" required accept=".pdf,.png,.jpg,.jpeg,.webp,.gif,.txt,.md,.docx,.pptx,.xlsx"></div><button type="submit">Envoyer</button></div>
+      <p class="muted">Formats : PDF, images, TXT, MD, DOCX, PPTX, XLSX.</p>
+    </form>
+  </div>
+  <div class="panel"><h2>Contenu</h2>${treeHtml}</div>
+  <script>
+    (function(){
+      var subject = document.getElementById('up-subject');
+      var chapter = document.getElementById('up-chapter');
+      if (!subject || !chapter) return;
+      function filter(){
+        var value = subject.value;
+        Array.prototype.forEach.call(chapter.options, function(option){
+          if (!option.value) return;
+          var show = option.getAttribute('data-subject') === value;
+          option.hidden = !show;
+        });
+        var current = chapter.options[chapter.selectedIndex];
+        if (current && current.hidden) chapter.value = '';
+      }
+      subject.addEventListener('change', filter);
+      filter();
+    })();
+  </script>
+  </body></html>`;
+}
+
+
 const server = http.createServer(async (req, res) => {
   // Sonde de santé Render : doit répondre sans authentification.
   if ((req.url || '').split('?')[0] === '/__health') {
@@ -457,7 +613,10 @@ const server = http.createServer(async (req, res) => {
 
   if (parsed.pathname === '/__admin') {
     if (!ADMIN_KEY) { res.writeHead(404); res.end('Introuvable'); return; }
-    if (req.method === 'GET') { sendHtml(res, 200, adminForm(false)); return; }
+    if (req.method === 'GET') {
+      sendHtml(res, 200, isAdmin(req) ? await adminDashboard() : adminForm(false));
+      return;
+    }
     if (req.method === 'POST') {
       let bodyText = '';
       try { bodyText = (await readBody(req, 4096)).toString('utf8'); } catch (_) {}
@@ -466,11 +625,104 @@ const server = http.createServer(async (req, res) => {
       const expected = Buffer.from(ADMIN_KEY);
       const ok = given.length === expected.length && timingSafeEqual(given, expected);
       if (!ok) { sendHtml(res, 401, adminForm(true)); return; }
-      try { sendHtml(res, 200, await adminDashboard()); }
-      catch (err) { sendHtml(res, 500, '<p>Erreur temporaire.</p>'); }
+      setAdminCookie(req, res);
+      res.writeHead(303, { Location: '/__admin' });
+      res.end();
       return;
     }
     res.writeHead(405); res.end('Méthode non autorisée');
+    return;
+  }
+
+  if (parsed.pathname === '/__admin/fiches') {
+    if (!isAdmin(req)) { res.writeHead(303, { Location: '/__admin' }); res.end(); return; }
+    if (req.method === 'GET') {
+      sendHtml(res, 200, await adminFichesPage(''));
+      return;
+    }
+    if (req.method === 'POST') {
+      if (!statsClient) {
+        sendHtml(res, 503, await adminFichesPage('Stockage indisponible pour le moment.'));
+        return;
+      }
+      try {
+        const type = String(req.headers['content-type'] || '');
+        let action = '';
+        let fields = {};
+        let file = null;
+        if (type.includes('multipart/form-data')) {
+          const form = await parseMultipart(req);
+          fields = form.fields;
+          file = form.file;
+          action = 'upload';
+        } else {
+          const params = new URLSearchParams((await readBody(req, 100000)).toString('utf8'));
+          params.forEach((value, key) => { fields[key] = value; });
+          action = fields.action || '';
+        }
+        if (action === 'add-subject') {
+          await fiches.addSubject(statsClient, fields.name);
+        } else if (action === 'add-chapter') {
+          await fiches.addChapter(statsClient, fields.subjectId, fields.name);
+        } else if (action === 'delete-subject') {
+          await fiches.deleteSubject(statsClient, fields.id);
+        } else if (action === 'delete-chapter') {
+          await fiches.deleteChapter(statsClient, fields.id);
+        } else if (action === 'delete-sheet') {
+          await fiches.deleteSheet(statsClient, fields.id);
+        } else if (action === 'upload') {
+          if (!file) throw new Error('Aucun fichier reçu.');
+          await fiches.addSheet(statsClient, {
+            subjectId: fields.subjectId,
+            chapterId: fields.chapterId,
+            title: fields.title,
+            filename: file.filename,
+            buffer: file.buffer,
+          });
+        } else {
+          throw new Error('Action inconnue.');
+        }
+        res.writeHead(303, { Location: '/__admin/fiches' });
+        res.end();
+      } catch (err) {
+        sendHtml(res, 400, await adminFichesPage(err.message || 'Erreur inconnue.'));
+      }
+      return;
+    }
+    res.writeHead(405); res.end('Méthode non autorisée');
+    return;
+  }
+
+  if (parsed.pathname === '/__fiches') {
+    if (!statsClient) { sendJson(res, 503, { error: 'Fiches indisponibles pour le moment.' }); return; }
+    try {
+      sendJson(res, 200, { subjects: await fiches.getTree(statsClient) });
+    } catch (err) {
+      console.log(`[fiches] lecture impossible : ${err.message}`);
+      sendJson(res, 500, { error: 'Erreur de chargement des fiches.' });
+    }
+    return;
+  }
+
+  if (parsed.pathname.startsWith('/__fiches/file/')) {
+    if (!statsClient) { sendJson(res, 503, { error: 'Fiches indisponibles.' }); return; }
+    const fileId = parsed.pathname.slice('/__fiches/file/'.length);
+    try {
+      const file = await fiches.getFile(statsClient, fileId);
+      if (!file) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Fiche introuvable'); return; }
+      const inline = /^application\/pdf/.test(file.meta.mime) || /^image\//.test(file.meta.mime);
+      res.writeHead(200, {
+        'Content-Type': file.meta.mime || 'application/octet-stream',
+        'Content-Length': file.buffer.length,
+        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(file.meta.filename || 'fiche')}`,
+        'Cache-Control': 'private, max-age=300',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(file.buffer);
+    } catch (err) {
+      console.log(`[fiches] fichier impossible : ${err.message}`);
+      sendJson(res, 500, { error: 'Erreur de lecture du fichier.' });
+    }
     return;
   }
 
