@@ -1,0 +1,17 @@
+# Déploiement Render (https://render.com) — Blueprint prêt à l'emploi.
+# Dans Render : New > Blueprint, choisir le dépôt, puis renseigner APP_USER / APP_PASS.
+services:
+  - type: web
+    name: just-for-school
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /
+    envVars:
+      - key: APP_USER
+        sync: false
+      - key: APP_PASS
+        sync: false
+      - key: PROXY_ALLOWED_HOSTS
+        value: index-education.net,moncollege-valdoise.fr
