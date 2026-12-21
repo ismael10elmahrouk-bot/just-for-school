@@ -12,7 +12,7 @@ const http = require('node:http');
 const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomBytes } = require('node:crypto');
+const { randomBytes, timingSafeEqual } = require('node:crypto');
 const { login, serializeSession, describeError } = require('./pronote-backend');
 
 const root = path.resolve(__dirname, 'www');
@@ -147,6 +147,137 @@ function readCookie(req, name) {
   }
   return '';
 }
+
+// --- Statistiques de connexion (privées, stockées dans Render Key Value) ------
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
+const STATS_REDIS_URL = process.env.STATS_REDIS_URL || '';
+let statsClient = null;
+
+async function initStats() {
+  if (!STATS_REDIS_URL) return;
+  try {
+    const { createClient } = require('redis');
+    const client = createClient({
+      url: STATS_REDIS_URL,
+      socket: {
+        connectTimeout: 5000,
+        reconnectStrategy: (retries) => Math.min(retries * 500, 5000),
+      },
+    });
+    client.on('error', (err) => console.log(`[stats] redis : ${err.message}`));
+    await client.connect();
+    statsClient = client;
+    console.log('[stats] connecté');
+  } catch (err) {
+    console.log(`[stats] indisponible : ${err.message}`);
+  }
+}
+
+async function recordLogin(username) {
+  if (!statsClient) return;
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const user = String(username || '').trim().toLowerCase().slice(0, 120) || 'inconnu';
+  try {
+    const prev = await statsClient.hGet('jfs:users', user);
+    let entry = { count: 0, first: now.toISOString() };
+    if (prev) { try { entry = JSON.parse(prev); } catch (_) {} }
+    entry.count = (Number(entry.count) || 0) + 1;
+    entry.last = now.toISOString();
+    await Promise.all([
+      statsClient.incr('jfs:total'),
+      statsClient.hIncrBy('jfs:days', day, 1),
+      statsClient.hSet('jfs:users', user, JSON.stringify(entry)),
+    ]);
+  } catch (err) {
+    console.log(`[stats] écriture impossible : ${err.message}`);
+  }
+}
+
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function sendHtml(res, status, html) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(html);
+}
+
+const adminStyle = `
+  *{box-sizing:border-box}body{margin:0;padding:24px;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#0f1115;color:#f2f4f8}
+  h1{font-size:1.35rem;margin:0 0 4px}p.sub{margin:0 0 22px;color:#98a2b3;font-size:.85rem}
+  form{max-width:340px;background:#171a21;padding:20px;border-radius:14px;border:1px solid #262b36}
+  label{display:block;font-size:.8rem;color:#98a2b3;margin-bottom:6px}
+  input{width:100%;padding:12px;border-radius:10px;border:1px solid #2c3240;background:#0f1115;color:#fff;font-size:1rem}
+  button{margin-top:14px;width:100%;padding:12px;border:0;border-radius:10px;background:#00ae42;color:#fff;font-weight:700;font-size:1rem;cursor:pointer}
+  .cards{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:22px}
+  .card{flex:1 1 150px;background:#171a21;border:1px solid #262b36;border-radius:14px;padding:16px}
+  .card .n{font-size:1.7rem;font-weight:700}.card .l{font-size:.78rem;color:#98a2b3;margin-top:2px}
+  table{width:100%;border-collapse:collapse;font-size:.88rem;background:#171a21;border-radius:14px;overflow:hidden}
+  th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #232833}th{color:#98a2b3;font-weight:600;font-size:.75rem;text-transform:uppercase;letter-spacing:.04em}
+  tr:last-child td{border-bottom:0}.muted{color:#98a2b3}
+`;
+
+function adminForm(error) {
+  return `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Statistiques - just for school</title><style>${adminStyle}</style></head><body>
+  <h1>Statistiques privées</h1><p class="sub">just for school</p>
+  <form method="post" action="/__admin">
+    <label for="key">Clé d'accès</label>
+    <input id="key" name="key" type="password" autocomplete="current-password" required>
+    ${error ? '<p class="sub" style="color:#ff6b6b;margin:10px 0 0">Clé incorrecte.</p>' : ''}
+    <button type="submit">Voir les statistiques</button>
+  </form></body></html>`;
+}
+
+async function adminDashboard() {
+  if (!statsClient) {
+    return `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Statistiques</title><style>${adminStyle}</style></head><body><h1>Statistiques</h1><p class="sub">Stockage des statistiques indisponible pour le moment.</p></body></html>`;
+  }
+  const [totalRaw, usersRaw, daysRaw] = await Promise.all([
+    statsClient.get('jfs:total'),
+    statsClient.hGetAll('jfs:users'),
+    statsClient.hGetAll('jfs:days'),
+  ]);
+  const total = Number(totalRaw) || 0;
+  const users = Object.entries(usersRaw || {}).map(([name, raw]) => {
+    let info = {};
+    try { info = JSON.parse(raw); } catch (_) {}
+    return { name, count: Number(info.count) || 0, first: info.first, last: info.last };
+  }).sort((a, b) => String(b.last || '').localeCompare(String(a.last || '')));
+  const unique = users.length;
+  const today = new Date().toISOString().slice(0, 10);
+  const todayCount = Number((daysRaw || {})[today]) || 0;
+  const last30 = (() => {
+    let sum = 0;
+    for (let i = 0; i < 30; i += 1) {
+      const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
+      sum += Number((daysRaw || {})[d]) || 0;
+    }
+    return sum;
+  })();
+  const fmt = (iso) => {
+    if (!iso) return '-';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '-';
+    return d.toLocaleString('fr-FR', { timeZone: 'Europe/Paris', dateStyle: 'short', timeStyle: 'short' });
+  };
+  const rows = users.length
+    ? users.map((u) => `<tr><td>${escapeHtml(u.name)}</td><td>${u.count}</td><td class="muted">${fmt(u.first)}</td><td class="muted">${fmt(u.last)}</td></tr>`).join('')
+    : '<tr><td colspan="4" class="muted">Personne ne s\'est encore connecté.</td></tr>';
+  return `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Statistiques - just for school</title><style>${adminStyle}</style></head><body>
+  <h1>Statistiques de connexion</h1><p class="sub">Mise à jour à chaque chargement · heure de Paris</p>
+  <div class="cards">
+    <div class="card"><div class="n">${unique}</div><div class="l">Personnes distinctes</div></div>
+    <div class="card"><div class="n">${total}</div><div class="l">Connexions au total</div></div>
+    <div class="card"><div class="n">${todayCount}</div><div class="l">Aujourd'hui</div></div>
+    <div class="card"><div class="n">${last30}</div><div class="l">30 derniers jours</div></div>
+  </div>
+  <table><thead><tr><th>Identifiant</th><th>Connexions</th><th>Première</th><th>Dernière</th></tr></thead><tbody>${rows}</tbody></table>
+  </body></html>`;
+}
+
 
 // --- Requête HTTP(S) native avec délai et relance ----------------------------
 // On n'utilise pas fetch() ici : son délai de connexion interne (10 s) est trop
@@ -324,6 +455,25 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (parsed.pathname === '/__admin') {
+    if (!ADMIN_KEY) { res.writeHead(404); res.end('Introuvable'); return; }
+    if (req.method === 'GET') { sendHtml(res, 200, adminForm(false)); return; }
+    if (req.method === 'POST') {
+      let bodyText = '';
+      try { bodyText = (await readBody(req, 4096)).toString('utf8'); } catch (_) {}
+      const key = new URLSearchParams(bodyText).get('key') || '';
+      const given = Buffer.from(key);
+      const expected = Buffer.from(ADMIN_KEY);
+      const ok = given.length === expected.length && timingSafeEqual(given, expected);
+      if (!ok) { sendHtml(res, 401, adminForm(true)); return; }
+      try { sendHtml(res, 200, await adminDashboard()); }
+      catch (err) { sendHtml(res, 500, '<p>Erreur temporaire.</p>'); }
+      return;
+    }
+    res.writeHead(405); res.end('Méthode non autorisée');
+    return;
+  }
+
   if (parsed.pathname === '/__preview-shim.js') {
     fs.readFile(shimFile, (err, data) => {
       if (err) { res.writeHead(500); res.end('Shim introuvable'); return; }
@@ -369,6 +519,7 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const result = await login(payload, (line) => console.log(line));
+      recordLogin(result.username).catch(() => {});
       sendJson(res, 200, {
         ok: true,
         session: serializeSession(result.session),
@@ -432,6 +583,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(port, host, () => {
+  initStats();
   console.log(`just for school — serveur web : http://${host}:${port}`);
   console.log('Relais Pronote actif (/__pronote_proxy) pour contourner le CORS du navigateur.');
   console.log('Connexion PRONOTE côté serveur active (/__pronote_auth), logs détaillés dans cette console.');
