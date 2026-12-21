@@ -265,6 +265,12 @@ async function handleProxy(req, res, targetParam) {
 
 // --- Serveur HTTP -------------------------------------------------------------
 const server = http.createServer(async (req, res) => {
+  // Sonde de santé Render : doit répondre sans authentification.
+  if ((req.url || '').split('?')[0] === '/__health') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end('{"ok":true}');
+    return;
+  }
   if (appUser && appPass) {
     const [scheme, creds] = String(req.headers.authorization || '').split(' ');
     const expected = Buffer.from(`${appUser}:${appPass}`).toString('base64');
