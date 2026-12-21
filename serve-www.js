@@ -12,6 +12,7 @@ const http = require('node:http');
 const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomBytes } = require('node:crypto');
 const { login, serializeSession, describeError } = require('./pronote-backend');
 
 const root = path.resolve(__dirname, 'www');
@@ -77,15 +78,37 @@ function readBody(req, limit = 10 * 1024 * 1024) {
   });
 }
 
-// --- Jar de cookies minimal (par hôte) pour le relais Pronote -----------------
-const cookieJar = new Map(); // hostname -> Map(name -> value)
+// --- Jar de cookies minimal, isolé par navigateur ------------------------------
+// Chaque visiteur reçoit un identifiant (cookie jfs_sid) et possède son propre
+// jar : deux personnes connectées en même temps ne mélangent jamais leurs sessions.
+const cookieJars = new Map(); // sid -> { at, hosts: Map(hostname -> Map(name -> value)) }
+const JAR_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+const JAR_MAX_CLIENTS = 200;
 
-function storeCookies(urlStr, setCookies) {
+function getJar(sid) {
+  let entry = cookieJars.get(sid);
+  if (!entry) { entry = { at: Date.now(), hosts: new Map() }; cookieJars.set(sid, entry); }
+  entry.at = Date.now();
+  return entry;
+}
+
+function pruneJars() {
+  const now = Date.now();
+  for (const [sid, entry] of cookieJars) {
+    if (now - entry.at > JAR_MAX_AGE_MS) cookieJars.delete(sid);
+  }
+  while (cookieJars.size > JAR_MAX_CLIENTS) {
+    cookieJars.delete(cookieJars.keys().next().value);
+  }
+}
+
+function storeCookies(sid, urlStr, setCookies) {
   if (!setCookies || !setCookies.length) return;
   let hostname;
   try { hostname = new URL(urlStr).hostname; } catch (_) { return; }
-  let jar = cookieJar.get(hostname);
-  if (!jar) { jar = new Map(); cookieJar.set(hostname, jar); }
+  const entry = getJar(sid);
+  let jar = entry.hosts.get(hostname);
+  if (!jar) { jar = new Map(); entry.hosts.set(hostname, jar); }
   for (const sc of setCookies) {
     const first = String(sc).split(';')[0];
     const eq = first.indexOf('=');
@@ -103,14 +126,26 @@ function storeCookies(urlStr, setCookies) {
   }
 }
 
-function cookieHeaderFor(urlStr, appCookies, appCookieHost) {
+function cookieHeaderFor(sid, urlStr, appCookies, appCookieHost) {
   const parts = [];
   let hostname = '';
   try { hostname = new URL(urlStr).hostname; } catch (_) {}
-  const jar = cookieJar.get(hostname);
+  const jar = cookieJars.get(sid)?.hosts.get(hostname);
   if (jar) for (const [k, v] of jar) parts.push(`${k}=${v}`);
   if (appCookies && hostname === appCookieHost) parts.push(appCookies);
   return parts.join('; ');
+}
+
+function readCookie(req, name) {
+  const raw = String(req.headers.cookie || '');
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim() === name) {
+      try { return decodeURIComponent(part.slice(idx + 1).trim()); } catch (_) { return ''; }
+    }
+  }
+  return '';
 }
 
 // --- Requête HTTP(S) native avec délai et relance ----------------------------
@@ -168,7 +203,7 @@ async function requestWithRetry(urlStr, method, headers, body) {
 }
 
 // --- Relais vers Pronote ------------------------------------------------------
-async function handleProxy(req, res, targetParam) {
+async function handleProxy(req, res, targetParam, sid) {
   let targetUrl;
   try {
     targetUrl = new URL(String(targetParam || ''));
@@ -224,7 +259,7 @@ async function handleProxy(req, res, targetParam) {
         throw new Error(`hôte non autorisé : ${new URL(currentUrl).hostname}`);
       }
       const h = { ...headers };
-      const cookie = cookieHeaderFor(currentUrl, appCookies, appCookieHost);
+      const cookie = cookieHeaderFor(sid, currentUrl, appCookies, appCookieHost);
       if (cookie) h['Cookie'] = cookie;
 
       response = await requestWithRetry(
@@ -234,7 +269,7 @@ async function handleProxy(req, res, targetParam) {
         (currentMethod === 'GET' || currentMethod === 'HEAD') ? undefined : currentBody,
       );
 
-      storeCookies(currentUrl, response.setCookies);
+      storeCookies(sid, currentUrl, response.setCookies);
 
       const location = response.location;
       const isRedirect = [301, 302, 303, 307, 308].includes(response.status) && location;
@@ -303,7 +338,13 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 405, { error: 'Méthode non autorisée' });
       return;
     }
-    await handleProxy(req, res, parsed.searchParams.get('url'));
+    let sid = readCookie(req, 'jfs_sid');
+    if (!/^[a-f0-9]{32}$/.test(sid)) {
+      sid = randomBytes(16).toString('hex');
+      res.setHeader('Set-Cookie', `jfs_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
+    }
+    pruneJars();
+    await handleProxy(req, res, parsed.searchParams.get('url'), sid);
     return;
   }
 
