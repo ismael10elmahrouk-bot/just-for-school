@@ -8,8 +8,26 @@
     />
     <meta name="theme-color" content="#00ae42" />
     <meta name="app-version" content="V5.7" />
-    <link rel="icon" type="image/svg+xml" href="./logo.svg">
     <title>just for school</title>
+    <script>
+      // Favicon dynamique : on essaie de récupérer l'icône depuis le serveur (Redis)
+      // si le serveur ne renvoie rien, on garde l'icône par défaut (logo.svg)
+      window.addEventListener('DOMContentLoaded', async () => {
+        try {
+          // d'abord enlever tout lien icon existant
+          const old = document.querySelector('link[rel="icon"]');
+          if (old) old.remove();
+          // créer un nouveau lien pointant vers l'endpoint dynamique
+          const link = document.createElement('link');
+          link.rel = 'icon';
+          link.type = 'image/svg+xml';
+          link.href = '/__app-icon';
+          document.head.appendChild(link);
+        } catch (e) {
+          // ignore : l'icône par défaut (logo.svg) restera en place
+        }
+      });
+    </script>
     <script src="./theme-picker.js"></script>
     <script src="./school-search.js"></script>
     <script src="./fiches.js"></script>
