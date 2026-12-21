@@ -1,0 +1,9 @@
+node_modules
+android
+base
+_archive
+.env
+*.apk
+*.ps1
+*.md
+.git
