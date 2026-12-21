@@ -18,6 +18,7 @@
     "@capacitor/android": "^9.2.0",
     "@capacitor/core": "^9.2.0",
     "@capacitor/local-notifications": "^9.0.1",
+    "busboy": "^1.6.0",
     "pawnote": "^1.6.2",
     "redis": "^6.4.0"
   },
