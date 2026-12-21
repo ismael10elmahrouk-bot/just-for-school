@@ -1,0 +1,26 @@
+{
+  "name": "pronote-mobile",
+  "private": true,
+  "version": "4.2.0",
+  "description": "just for school - application Android (Capacitor) et version web auto-hébergeable",
+  "main": "serve-www.js",
+  "scripts": {
+    "start": "node serve-www.js",
+    "sync": "cap sync android",
+    "build:apk": "cd android && gradlew.bat assembleDebug",
+    "test:login": "node test-pronote-login.js",
+    "preview": "node serve-www.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/local-notifications": "^9.0.1",
+    "pawnote": "^1.6.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.2.0"
+  }
+}
