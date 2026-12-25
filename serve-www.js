@@ -157,6 +157,16 @@ const ADMIN_TOKEN = ADMIN_KEY
   : '';
 let statsClient = null;
 
+const APP_ICON_REDIS_KEY = 'jfs:app-icon';
+
+async function initAppIcon() {
+  if (!statsClient) return;
+  try {
+    const prev = await statsClient.get(APP_ICON_REDIS_KEY);
+    if (prev) globalThis.__APP_ICON_SVG = prev;
+  } catch (_) {}
+}
+
 async function initStats() {
   if (!STATS_REDIS_URL) return;
   try {
@@ -481,6 +491,32 @@ function formatSize(bytes) {
   return `${(n / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
+async function getAppIcon() {
+  if (!statsClient) return null;
+  try {
+    const svg = await statsClient.get(APP_ICON_REDIS_KEY);
+    return svg || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+async function setAppIconFromAdmin(req) {
+  if (!isAdmin(req)) return '';
+  // Parse multipart form data
+  let fields = {};
+  let file = null;
+  try { const form = await parseMultipart(req); fields = form.fields; file = form.file; } catch (_) { return ''; }
+  if (!file || !file.buffer) return '';
+  try {
+    const svgText = file.buffer.toString('utf8'); // texte brut du SVG
+    await statsClient.set(APP_ICON_REDIS_KEY, svgText);
+    return svgText;
+  } catch (_) {
+    return '';
+  }
+}
+
 async function adminFichesPage(error) {
   const extraStyle = `
     .panel{background:#171a21;border:1px solid #262b36;border-radius:14px;padding:16px;margin-bottom:16px}
@@ -693,7 +729,30 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // icône de l'application
+  if (parsed.pathname === '/__app-icon') {
+    try {
+      const svg = await getAppIcon();
+      res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8' });
+      res.end(svg);
+    } catch (_) {
+      res.writeHead(500); res.end('Erreur');
+    }
+    return;
+  }
+
+  if (parsed.pathname === '/__admin/icon') {
+    if (!isAdmin(req)) { res.writeHead(303, { Location: '/__admin' }); res.end(); return; }
+    const svgBase64 = await setAppIconFromAdmin(req);
+    // After uploading, redirect back to admin dashboard
+    res.writeHead(303, { Location: '/__admin' });
+    res.end();
+    return;
+  }
+
   if (parsed.pathname === '/__fiches') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
     if (!statsClient) { sendJson(res, 503, { error: 'Fiches indisponibles pour le moment.' }); return; }
     try {
       sendJson(res, 200, { subjects: await fiches.getTree(statsClient) });
@@ -705,6 +764,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (parsed.pathname.startsWith('/__fiches/file/')) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
     if (!statsClient) { sendJson(res, 503, { error: 'Fiches indisponibles.' }); return; }
     const fileId = parsed.pathname.slice('/__fiches/file/'.length);
     try {
@@ -836,6 +897,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(port, host, () => {
   initStats();
+  initAppIcon();
   console.log(`just for school — serveur web : http://${host}:${port}`);
   console.log('Relais Pronote actif (/__pronote_proxy) pour contourner le CORS du navigateur.');
   console.log('Connexion PRONOTE côté serveur active (/__pronote_auth), logs détaillés dans cette console.');
