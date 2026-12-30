@@ -214,6 +214,22 @@
     return weights > 0 ? sum / weights : null;
   }
 
+  // Moyenne "Pronote" de la période : moyennes officielles par matière
+  // pondérées par les coefficients de matière (1 par défaut).
+  function subjectOverall(data, coeffs) {
+    var sum = 0;
+    var weights = 0;
+    ((data && data.subjects) || []).forEach(function (subj) {
+      var v = subj && subj.officialAverage;
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) return;
+      var c = Number(coeffs && (coeffs[subj.subjectId] !== undefined ? coeffs[subj.subjectId] : coeffs[subj.subjectName]));
+      if (!Number.isFinite(c) || c <= 0) c = 1;
+      sum += Number(v) * c;
+      weights += c;
+    });
+    return weights > 0 ? sum / weights : null;
+  }
+
   function fmt(value) {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
     return Number(value).toFixed(2).replace('.', ',');
@@ -308,7 +324,8 @@
     var brevet = brevetInfo();
     var period = a.activePeriodData && a.activePeriodData.period ? a.activePeriodData.period : null;
     var grades = a.activePeriodData && Array.isArray(a.activePeriodData.grades) ? a.activePeriodData.grades : [];
-    var avg = weightedAverage(grades);
+    var avg = subjectOverall(a.activePeriodData, a.subjectCoeffs);
+    if (avg === null) avg = weightedAverage(grades);
     var grid = el('div', 'jft-grid2');
     var brevetCard = el('div', 'jft-stat jft-stat-brevet');
     brevetCard.appendChild(el('div', 'jft-stat-label', '🎓 Brevet'));

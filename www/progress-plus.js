@@ -83,6 +83,22 @@
     return { average: weights > 0 ? sum / weights : null, weights: weights, count: count };
   }
 
+  // Moyenne "Pronote" d'une période : moyenne des moyennes officielles par matière,
+  // pondérées par les coefficients de matière (1 par défaut).
+  function subjectOverall(data, coeffs) {
+    var sum = 0;
+    var weights = 0;
+    ((data && data.subjects) || []).forEach(function (subj) {
+      var v = subj && subj.officialAverage;
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) return;
+      var c = Number(coeffs && (coeffs[subj.subjectId] !== undefined ? coeffs[subj.subjectId] : coeffs[subj.subjectName]));
+      if (!Number.isFinite(c) || c <= 0) c = 1;
+      sum += Number(v) * c;
+      weights += c;
+    });
+    return weights > 0 ? sum / weights : null;
+  }
+
   function classAverageOf(data) {
     if (data && data.officialClassAverage !== null && data.officialClassAverage !== undefined && Number.isFinite(Number(data.officialClassAverage))) {
       return Number(data.officialClassAverage);
@@ -176,7 +192,9 @@
     results.forEach(function (entry) {
       var label = entry.period && entry.period.name ? entry.period.name : 'Période';
       var stats = weightedStats(entry.data && entry.data.grades);
-      var avg = stats.average;
+      var currentApp = getApp();
+      var avg = subjectOverall(entry.data, currentApp && currentApp.subjectCoeffs);
+      if (avg === null) avg = stats.average;
       var cls = entry.data ? classAverageOf(entry.data) : null;
       if (avg !== null) numericValues.push({ name: label, value: avg });
 
@@ -231,6 +249,8 @@
     if (existing && existing.parentNode === main) return;
 
     var stats = weightedStats(app.activePeriodData.grades);
+    var overall = subjectOverall(app.activePeriodData, app.subjectCoeffs);
+    var currentAverage = overall !== null ? overall : stats.average;
     var saved = readGoal();
     var card = el('section', 'card jfs-goal-card');
     card.id = 'jfs-goal-card';
@@ -239,7 +259,7 @@
     head.appendChild(el('h2', 'card-title', '🎯 Objectif de moyenne'));
     card.appendChild(head);
 
-    card.appendChild(el('p', 'jfs-goal-now', stats.average === null ? 'Aucune note chiffrée pour calculer ta moyenne actuelle.' : 'Moyenne actuelle (notes × coefficients) : ' + fmt(stats.average) + '/20 · ' + stats.count + ' note' + (stats.count > 1 ? 's' : '') + ' · total coeff. ' + fmt(stats.weights)));
+    card.appendChild(el('p', 'jfs-goal-now', currentAverage === null ? 'Aucune note chiffrée pour calculer ta moyenne actuelle.' : 'Moyenne actuelle (Pronote) : ' + fmt(currentAverage) + '/20 · ' + stats.count + ' note' + (stats.count > 1 ? 's' : '') + ' · total coeff. ' + fmt(stats.weights)));
 
     var presets = el('div', 'jfs-goal-presets');
     [12, 14, 15, 16, 18].forEach(function (val) {
@@ -307,7 +327,7 @@
       current.coeff = coeff;
       writeGoal(current);
 
-      var M = stats.average;
+      var M = currentAverage;
       var W = stats.weights;
       var required = M === null ? target : (target * (W + coeff) - M * W) / coeff;
       var newWithZero = M === null ? 0 : (M * W) / (W + coeff);
